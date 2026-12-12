@@ -41,6 +41,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val settingsRepo = SettingsRepository(application)
     private val imageVaultRepo = ImageVaultRepository(application)
     private val consoleRepo = ConsoleRepository()
+    private val jsLogLock = Any()
+    private var lastJsLogKey: String = ""
+    private var lastJsLogAtMs: Long = 0L
 
     private val _settings = MutableStateFlow(settingsRepo.loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -221,7 +224,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun triggerSoftRefresh() {
         _webState.update { it.copy(lastSoftRefreshMs = System.currentTimeMillis()) }
-        consoleRepo.logScript("🔄 Desatascar (Soft refresh) disparado", LogLevel.INFO)
         _webCommands.tryEmit(WebCommand.SoftRefresh)
     }
 
@@ -389,19 +391,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onJsLog(levelStr: String, message: String) {
-        val isScriptTag = message.contains("[LMArena]", ignoreCase = true) ||
-            message.contains("[Custom]", ignoreCase = true)
+        val clean = message.trim()
+        if (clean.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val key = "${levelStr.uppercase(Locale.US)}:$clean"
+        synchronized(jsLogLock) {
+            if (key == lastJsLogKey && (now - lastJsLogAtMs) < 300L) {
+                return
+            }
+            lastJsLogKey = key
+            lastJsLogAtMs = now
+        }
+
+        val isScriptTag = clean.contains("[LMArena]", ignoreCase = true) ||
+            clean.contains("[Custom]", ignoreCase = true)
         val level = when (levelStr.uppercase(Locale.US)) {
             "ERROR" -> LogLevel.ERROR
             "WARNING", "WARN" -> LogLevel.WARNING
-            else -> if (message.contains("✅") || message.contains("🚀")) LogLevel.SUCCESS else LogLevel.INFO
+            else -> if (clean.contains("✅") || clean.contains("🚀")) LogLevel.SUCCESS else LogLevel.INFO
         }
         val source = when {
             isScriptTag -> LogSource.SCRIPT
             level == LogLevel.ERROR -> LogSource.ERROR
             else -> LogSource.SCRIPT
         }
-        consoleRepo.log(source, level, message)
+        consoleRepo.log(source, level, clean)
     }
 
     fun onImageCapturedFromWeb(
@@ -412,9 +426,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         mimeTypeHint: String,
         timestampMs: Long
     ) {
-        val host = Uri.parse(currentWebUrl).host
-            ?: Uri.parse(sourceUrl).host
-            ?: _settings.value.activeDomain.host
+        val host = resolveHost(currentWebUrl, sourceUrl)
         viewModelScope.launch {
             val saved = imageVaultRepo.saveFromDataUrl(
                 dataUrl = dataUrl,
@@ -424,14 +436,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 mimeTypeHint = mimeTypeHint,
                 timestampMs = timestampMs
             )
-            if (saved != null) {
-                refreshImageVault()
-                _webState.update { it.copy(sessionCapturedCount = it.sessionCapturedCount + 1) }
-                consoleRepo.logScript(
-                    "📸 Guardada en Biblioteca: ${saved.fileName} (${saved.originHost})",
-                    LogLevel.SUCCESS
-                )
-            }
+            handleImageSaved(saved)
+        }
+    }
+
+    fun onImageUrlCapturedFromWeb(
+        imageUrl: String,
+        currentWebUrl: String,
+        captureSource: String,
+        userAgent: String,
+        cookies: String?
+    ) {
+        val host = resolveHost(currentWebUrl, imageUrl)
+        viewModelScope.launch {
+            val saved = imageVaultRepo.saveFromRemoteUrl(
+                imageUrl = imageUrl,
+                originHost = host,
+                captureSource = captureSource,
+                userAgent = userAgent,
+                cookies = cookies
+            )
+            handleImageSaved(saved)
+        }
+    }
+
+    private fun resolveHost(currentWebUrl: String, fallbackUrl: String): String {
+        return Uri.parse(currentWebUrl).host
+            ?: Uri.parse(fallbackUrl).host
+            ?: _settings.value.activeDomain.host
+    }
+
+    private fun handleImageSaved(saved: CapturedImage?) {
+        if (saved != null) {
+            refreshImageVault()
+            _webState.update { it.copy(sessionCapturedCount = it.sessionCapturedCount + 1) }
+            consoleRepo.logScript(
+                "📸 Guardada en Biblioteca: ${saved.fileName} (${saved.originHost})",
+                LogLevel.SUCCESS
+            )
         }
     }
 
@@ -445,6 +487,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setImageSearchQuery(query: String) {
         _imageSearchQuery.value = query
+    }
+
+    fun resetLibraryFilters() {
+        _dateFilter.value = DateFilter.ALL
+        _originFilter.value = OriginFilter.ALL
+        _imageSearchQuery.value = ""
     }
 
     fun setConsoleFilter(filter: ConsoleFilter) {
@@ -476,16 +524,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun exportImageToGallery(image: CapturedImage) {
+    fun exportImageToGallery(
+        image: CapturedImage,
+        onResult: ((Boolean, String) -> Unit)? = null
+    ) {
         viewModelScope.launch {
             val result = imageVaultRepo.exportToGallery(image)
             result.onSuccess { msg ->
                 consoleRepo.logApp(msg, LogLevel.SUCCESS)
                 emitSnackbar(msg)
+                onResult?.invoke(true, msg)
             }.onFailure { err ->
                 val msg = err.message ?: "Error al exportar imagen"
                 consoleRepo.logError(msg)
                 emitSnackbar(msg)
+                onResult?.invoke(false, msg)
             }
         }
     }

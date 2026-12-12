@@ -192,13 +192,15 @@ object LMArenaScripts {
 
     /**
      * Native companion bridge injected before COMPACT_USERSCRIPT.
-     * Captures logs and IndexedDB blobs cleanly without modifying the original userscript.
+     * Captures logs, IndexedDB blobs, large generated DOM images, and SPA inner-scroll state
+     * without modifying the original userscript.
      */
     val PRE_HOOK_BRIDGE_JS: String = """
 (function () {
   if (window.__lmProBridgeInstalled) return;
   window.__lmProBridgeInstalled = true;
   window.__lmSyncedIds = window.__lmSyncedIds || new Set();
+  window.__lmCapturedUrls = window.__lmCapturedUrls || new Set();
   window.__lmDomPanelVisible = false;
 
   function forwardLog(level, args) {
@@ -258,6 +260,43 @@ object LMArenaScripts {
     } catch (_) {}
   }
 
+  function captureImgElement(img, sourceTag, minDim) {
+    try {
+      if (!img || !img.complete) return false;
+      const w = img.naturalWidth || img.width || 0;
+      const h = img.naturalHeight || img.height || 0;
+      if (w < minDim || h < minDim) return false;
+      const src = img.currentSrc || img.src || '';
+      if (!src) return false;
+      const lowerMeta = (src + ' ' + (img.alt || '') + ' ' + (img.className || '')).toLowerCase();
+      if (sourceTag === 'dom-auto' && /(avatar|favicon|logo|emoji|badge|icon)/.test(lowerMeta)) {
+        return false;
+      }
+      if (window.__lmCapturedUrls.has(src)) return false;
+      window.__lmCapturedUrls.add(src);
+
+      if (src.startsWith('data:image/')) {
+        if (window.AndroidLMArena && typeof window.AndroidLMArena.onImageCaptured === 'function') {
+          window.AndroidLMArena.onImageCaptured(src, window.location.href, sourceTag, 'image/png', Date.now());
+          return true;
+        }
+      } else if (src.startsWith('blob:') || /^https?:\/\//i.test(src)) {
+        fetch(src).then(r => {
+          if (!r.ok) throw new Error('HTTP ' + r.status);
+          return r.blob();
+        }).then(b => {
+          sendBlobToNative(b, src, sourceTag, Date.now(), 'img_' + src);
+        }).catch(() => {
+          if (/^https?:\/\//i.test(src) && window.AndroidLMArena && typeof window.AndroidLMArena.onImageUrlCaptured === 'function') {
+            window.AndroidLMArena.onImageUrlCaptured(src, window.location.href, sourceTag);
+          }
+        });
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   if (typeof window.GM_download !== 'function') {
     window.GM_download = function (details) {
       try {
@@ -265,7 +304,11 @@ object LMArenaScripts {
         if (!url) return;
         fetch(url).then(r => r.blob()).then(b => {
           sendBlobToNative(b, url, 'gm-download', Date.now());
-        }).catch(() => {});
+        }).catch(() => {
+          if (/^https?:\/\//i.test(url) && window.AndroidLMArena && typeof window.AndroidLMArena.onImageUrlCaptured === 'function') {
+            window.AndroidLMArena.onImageUrlCaptured(url, window.location.href, 'gm-download');
+          }
+        });
       } catch (_) {}
     };
   }
@@ -330,28 +373,13 @@ object LMArenaScripts {
 
   window.__lmScanDomImages = function () {
     try {
+      window.__lmCapturedUrls.clear();
       let count = 0;
       const imgs = document.querySelectorAll('img');
       imgs.forEach(function (img) {
-        try {
-          if (!img.complete) return;
-          const w = img.naturalWidth || img.width || 0;
-          const h = img.naturalHeight || img.height || 0;
-          if (w < 120 || h < 120) return;
-          const src = img.currentSrc || img.src || '';
-          if (!src) return;
-          if (src.startsWith('data:image/')) {
-            if (window.AndroidLMArena && typeof window.AndroidLMArena.onImageCaptured === 'function') {
-              window.AndroidLMArena.onImageCaptured(src, window.location.href, 'dom-scan', 'image/png', Date.now());
-              count++;
-            }
-          } else if (src.startsWith('blob:') || /^https?:\/\//i.test(src)) {
-            fetch(src).then(r => r.blob()).then(b => {
-              sendBlobToNative(b, src, 'dom-scan', Date.now(), 'dom_' + src);
-            }).catch(() => {});
-            count++;
-          }
-        } catch (_) {}
+        if (captureImgElement(img, 'dom-scan', 120)) {
+          count++;
+        }
       });
       console.log('[LMArena] Escaneo DOM completado (' + count + ' candidatas)');
     } catch (e) {
@@ -361,14 +389,13 @@ object LMArenaScripts {
 
   window.__lmSoftRefresh = function () {
     try {
-      console.log('[LMArena] 🔄 Soft refresh');
-      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
-      window.dispatchEvent(new Event('focus', { bubbles: true }));
       const btn = document.getElementById('lm-refresh');
       if (btn && typeof btn.click === 'function') {
-        // Trigger visual refresh inside DOM debug box if present
-        const dbg = document.getElementById('lm-debug');
-        if (dbg) dbg.textContent = '[' + new Date().toLocaleTimeString() + '] 🔄 Soft refresh';
+        btn.click();
+      } else {
+        console.log('[LMArena] 🔄 Soft refresh');
+        document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+        window.dispatchEvent(new Event('focus', { bubbles: true }));
       }
     } catch (_) {}
   };
@@ -381,16 +408,62 @@ object LMArenaScripts {
     }
   };
 
+  // Detect inner scrollable containers so native SwipeRefreshLayout does not hijack chat scrolling
   try {
-    const observer = new MutationObserver(function () {
+    document.addEventListener('touchstart', function (e) {
+      try {
+        let el = e.target;
+        let innerScrolled = false;
+        while (el && el !== document.body && el !== document.documentElement) {
+          if (el.scrollTop > 2 && el.scrollHeight > el.clientHeight) {
+            innerScrolled = true;
+            break;
+          }
+          el = el.parentElement;
+        }
+        if (window.AndroidLMArena && typeof window.AndroidLMArena.onInnerScrollState === 'function') {
+          window.AndroidLMArena.onInnerScrollState(innerScrolled);
+        }
+      } catch (_) {}
+    }, { passive: true, capture: true });
+  } catch (_) {}
+
+  // Watch DOM panel visibility and automatically capture large newly-loaded Arena images
+  try {
+    function watchImgLoad(node) {
+      if (!node || node.nodeType !== 1) return;
+      if (node.tagName === 'IMG') {
+        if (node.complete) {
+          captureImgElement(node, 'dom-auto', 256);
+        } else if (!node.__lmWatched) {
+          node.__lmWatched = true;
+          node.addEventListener('load', function () {
+            captureImgElement(node, 'dom-auto', 256);
+          }, { once: true });
+        }
+      } else if (node.querySelectorAll) {
+        node.querySelectorAll('img').forEach(function (img) {
+          watchImgLoad(img);
+        });
+      }
+    }
+
+    const observer = new MutationObserver(function (mutations) {
       const panel = document.getElementById('lmarena-interceptor-panel');
       if (panel) {
         panel.style.setProperty('display', window.__lmDomPanelVisible ? 'block' : 'none', 'important');
+      }
+      for (let i = 0; i < mutations.length; i++) {
+        const added = mutations[i].addedNodes;
+        for (let j = 0; j < added.length; j++) {
+          watchImgLoad(added[j]);
+        }
       }
     });
     const attach = function () {
       if (document.documentElement) {
         observer.observe(document.documentElement, { childList: true, subtree: true });
+        watchImgLoad(document.documentElement);
       } else {
         setTimeout(attach, 200);
       }
@@ -424,6 +497,17 @@ object LMArenaScripts {
   if (typeof window.__lmScanDomImages === 'function') {
     window.__lmScanDomImages();
   }
+})();
+    """.trimIndent()
+
+    val CLEAR_INDEXED_DB_JS: String = """
+(function() {
+  try {
+    if (window.__lmSyncedIds) window.__lmSyncedIds.clear();
+    if (window.__lmCapturedUrls) window.__lmCapturedUrls.clear();
+    indexedDB.deleteDatabase('lmarena_interceptor');
+    console.log('[LMArena] IndexedDB lmarena_interceptor eliminada');
+  } catch (e) {}
 })();
     """.trimIndent()
 

@@ -19,6 +19,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -115,53 +117,129 @@ class ImageVaultRepository(private val context: Context) {
             val payload = dataUrl.substring(commaIdx + 1)
 
             val extractedMime = header.substringAfter("data:", "").substringBefore(";").trim()
-            val mimeType = when {
-                extractedMime.startsWith("image/") -> extractedMime
-                mimeTypeHint.startsWith("image/") -> mimeTypeHint
-                else -> "image/png"
-            }
+            val mimeType = resolveMimeType(extractedMime, mimeTypeHint)
             val bytes = Base64.decode(payload, Base64.DEFAULT)
-            if (bytes.size < 64) return@withContext null
-
-            val hash = sha256Hex(bytes)
-            synchronized(lock) {
-                val existing = loadImages()
-                if (existing.any { it.contentHash == hash }) {
-                    return@withContext null
-                }
-
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-
-                val ext = extensionForMime(mimeType)
-                val id = UUID.randomUUID().toString()
-                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(timestampMs))
-                val fileName = "LMArena_${stamp}_${id.take(6)}.$ext"
-                val outFile = File(imagesDir, fileName)
-                FileOutputStream(outFile).use { fos ->
-                    fos.write(bytes)
-                    fos.flush()
-                }
-
-                val captured = CapturedImage(
-                    id = id,
-                    fileName = fileName,
-                    filePath = outFile.absolutePath,
-                    sourceUrl = sourceUrl,
-                    originHost = normalizeOriginHost(originHost, sourceUrl),
-                    captureSource = captureSource,
-                    mimeType = mimeType,
-                    sizeBytes = bytes.size.toLong(),
-                    width = bounds.outWidth.coerceAtLeast(0),
-                    height = bounds.outHeight.coerceAtLeast(0),
-                    timestampMs = timestampMs,
-                    contentHash = hash
-                )
-                persistImages(listOf(captured) + existing)
-                captured
-            }
+            saveImageBytes(
+                bytes = bytes,
+                sourceUrl = sourceUrl,
+                originHost = originHost,
+                captureSource = captureSource,
+                mimeType = mimeType,
+                timestampMs = timestampMs
+            )
         } catch (_: Exception) {
             null
+        }
+    }
+
+    suspend fun saveFromRemoteUrl(
+        imageUrl: String,
+        originHost: String,
+        captureSource: String,
+        userAgent: String,
+        cookies: String?
+    ): CapturedImage? = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        try {
+            if (!imageUrl.startsWith("https://", ignoreCase = true) &&
+                !imageUrl.startsWith("http://", ignoreCase = true)
+            ) {
+                return@withContext null
+            }
+            conn = (URL(imageUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                instanceFollowRedirects = true
+                if (userAgent.isNotBlank()) setRequestProperty("User-Agent", userAgent)
+                if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
+            }
+            if (conn.responseCode !in 200..299) return@withContext null
+            val contentType = conn.contentType?.substringBefore(';')?.trim().orEmpty()
+            val bytes = conn.inputStream.use { it.readBytes() }
+            if (bytes.size < 64) return@withContext null
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            val validImage = contentType.startsWith("image/", ignoreCase = true) ||
+                (bounds.outWidth > 0 && bounds.outHeight > 0)
+            if (!validImage) return@withContext null
+
+            val mimeType = resolveMimeType(contentType, bounds.outMimeType ?: "image/png")
+            saveImageBytes(
+                bytes = bytes,
+                sourceUrl = imageUrl,
+                originHost = originHost,
+                captureSource = captureSource,
+                mimeType = mimeType,
+                timestampMs = System.currentTimeMillis()
+            )
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun resolveMimeType(primary: String, fallback: String): String {
+        return when {
+            primary.startsWith("image/", ignoreCase = true) -> primary.lowercase(Locale.US)
+            fallback.startsWith("image/", ignoreCase = true) -> fallback.lowercase(Locale.US)
+            else -> "image/png"
+        }
+    }
+
+    private fun sanitizeSourceUrl(sourceUrl: String): String {
+        if (sourceUrl.startsWith("data:", ignoreCase = true)) {
+            return "data:image/* (inline)"
+        }
+        return if (sourceUrl.length > 512) sourceUrl.take(512) else sourceUrl
+    }
+
+    private fun saveImageBytes(
+        bytes: ByteArray,
+        sourceUrl: String,
+        originHost: String,
+        captureSource: String,
+        mimeType: String,
+        timestampMs: Long
+    ): CapturedImage? {
+        if (bytes.size < 64) return null
+        val hash = sha256Hex(bytes)
+        synchronized(lock) {
+            val existing = loadImages()
+            if (existing.any { it.contentHash == hash }) {
+                return null
+            }
+
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+
+            val ext = extensionForMime(mimeType)
+            val id = UUID.randomUUID().toString()
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(timestampMs))
+            val fileName = "LMArena_${stamp}_${id.take(6)}.$ext"
+            val outFile = File(imagesDir, fileName)
+            FileOutputStream(outFile).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+            }
+
+            val captured = CapturedImage(
+                id = id,
+                fileName = fileName,
+                filePath = outFile.absolutePath,
+                sourceUrl = sanitizeSourceUrl(sourceUrl),
+                originHost = normalizeOriginHost(originHost, sourceUrl),
+                captureSource = captureSource,
+                mimeType = mimeType,
+                sizeBytes = bytes.size.toLong(),
+                width = bounds.outWidth.coerceAtLeast(0),
+                height = bounds.outHeight.coerceAtLeast(0),
+                timestampMs = timestampMs,
+                contentHash = hash
+            )
+            persistImages(listOf(captured) + existing)
+            return captured
         }
     }
 
@@ -188,31 +266,21 @@ class ImageVaultRepository(private val context: Context) {
 
     suspend fun loadThumbnail(filePath: String, maxSizePx: Int = 480): Bitmap? = withContext(Dispatchers.IO) {
         thumbnailCache.get(filePath)?.let { return@withContext it }
-        try {
-            val file = File(filePath)
-            if (!file.exists()) return@withContext null
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(filePath, opts)
-            var sampleSize = 1
-            val maxDim = maxOf(opts.outWidth, opts.outHeight)
-            while (maxDim / sampleSize > maxSizePx) {
-                sampleSize *= 2
-            }
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize.coerceAtLeast(1) }
-            val bmp = BitmapFactory.decodeFile(filePath, decodeOpts)
-            if (bmp != null) {
-                thumbnailCache.put(filePath, bmp)
-            }
-            bmp
-        } catch (_: Exception) {
-            null
+        val bmp = decodeSampledBitmap(filePath, maxSizePx)
+        if (bmp != null) {
+            thumbnailCache.put(filePath, bmp)
         }
+        bmp
     }
 
     suspend fun loadFullBitmap(filePath: String, maxSizePx: Int = 2048): Bitmap? = withContext(Dispatchers.IO) {
-        try {
+        decodeSampledBitmap(filePath, maxSizePx)
+    }
+
+    private fun decodeSampledBitmap(filePath: String, maxSizePx: Int): Bitmap? {
+        return try {
             val file = File(filePath)
-            if (!file.exists()) return@withContext null
+            if (!file.exists()) return null
             val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(filePath, opts)
             var sampleSize = 1
@@ -235,9 +303,12 @@ class ImageVaultRepository(private val context: Context) {
             }
 
             val resolver = context.contentResolver
+            val nowMs = System.currentTimeMillis()
             val contentValues = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, image.fileName)
                 put(MediaStore.Images.Media.MIME_TYPE, image.mimeType)
+                put(MediaStore.Images.Media.DATE_ADDED, nowMs / 1000L)
+                put(MediaStore.Images.Media.DATE_TAKEN, nowMs)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     put(
                         MediaStore.Images.Media.RELATIVE_PATH,

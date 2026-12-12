@@ -8,10 +8,12 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Environment
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -98,10 +100,13 @@ import com.nh.lmarenapro.ui.components.EnhancedFloatingPanel
 import com.nh.lmarenapro.ui.components.PastelIconTile
 import com.nh.lmarenapro.ui.theme.LMArenaTheme
 import com.nh.lmarenapro.viewmodel.MainViewModel
+import java.util.concurrent.atomic.AtomicBoolean
 
 class LMArenaWebBridge(
     private val onLog: (String, String) -> Unit,
-    private val onImage: (String, String, String, String, Long) -> Unit
+    private val onImage: (String, String, String, String, Long) -> Unit,
+    private val onImageUrl: (String, String, String) -> Unit,
+    private val onInnerScroll: (Boolean) -> Unit
 ) {
     @JavascriptInterface
     fun onJsLog(level: String?, message: String?) {
@@ -128,9 +133,25 @@ class LMArenaWebBridge(
             )
         }
     }
+
+    @JavascriptInterface
+    fun onImageUrlCaptured(
+        imageUrl: String?,
+        pageUrl: String?,
+        captureSource: String?
+    ) {
+        if (!imageUrl.isNullOrBlank()) {
+            onImageUrl(imageUrl, pageUrl ?: "", captureSource ?: "dom-scan")
+        }
+    }
+
+    @JavascriptInterface
+    fun onInnerScrollState(scrolled: Boolean) {
+        onInnerScroll(scrolled)
+    }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
 @Composable
 fun WebViewScreen(
     isSelectedTab: Boolean,
@@ -149,6 +170,9 @@ fun WebViewScreen(
     var containerSize by remember { mutableStateOf(IntSize.Zero) }
     var pendingFileCallback by remember { mutableStateOf<ValueCallback<Array<Uri>>?>(null) }
     var defaultUserAgent by remember { mutableStateOf("") }
+    val innerWebScrolled = remember { AtomicBoolean(false) }
+    val multiTouchActive = remember { AtomicBoolean(false) }
+    var coreInjectedUrl by remember { mutableStateOf("") }
 
     val fileChooserLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -184,7 +208,10 @@ fun WebViewScreen(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> webViewRef?.onResume()
-                Lifecycle.Event.ON_PAUSE -> webViewRef?.onPause()
+                Lifecycle.Event.ON_PAUSE -> {
+                    webViewRef?.onPause()
+                    CookieManager.getInstance().flush()
+                }
                 else -> Unit
             }
         }
@@ -210,6 +237,7 @@ fun WebViewScreen(
         val wv = webViewRef ?: return@LaunchedEffect
         if (defaultUserAgent.isBlank()) {
             defaultUserAgent = wv.settings.userAgentString
+                .ifBlank { WebSettings.getDefaultUserAgent(context) }
         }
         wv.settings.userAgentString = if (settings.desktopUserAgent) {
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
@@ -229,7 +257,12 @@ fun WebViewScreen(
                     wv.loadUrl(cmd.url)
                 }
                 is WebCommand.Reload -> {
-                    wv.reload()
+                    val existingUrl = wv.url
+                    if (existingUrl.isNullOrBlank() || existingUrl == "about:blank") {
+                        wv.loadUrl(viewModel.webState.value.currentUrl.ifBlank { viewModel.settings.value.activeDomain.url })
+                    } else {
+                        wv.reload()
+                    }
                 }
                 is WebCommand.GoBack -> {
                     if (wv.canGoBack()) wv.goBack()
@@ -259,6 +292,7 @@ fun WebViewScreen(
                     wv.evaluateJavascript(LMArenaScripts.buildDynamicEnhancementsJs(latestSettings), null)
                 }
                 is WebCommand.ClearWebStorage -> {
+                    wv.evaluateJavascript(LMArenaScripts.CLEAR_INDEXED_DB_JS, null)
                     wv.clearCache(true)
                     wv.clearFormData()
                     wv.clearHistory()
@@ -429,6 +463,7 @@ fun WebViewScreen(
                             setSupportMultipleWindows(false)
                             if (defaultUserAgent.isBlank()) {
                                 defaultUserAgent = userAgentString
+                                    .ifBlank { WebSettings.getDefaultUserAgent(ctx) }
                             }
                             if (settings.desktopUserAgent) {
                                 userAgentString =
@@ -442,6 +477,11 @@ fun WebViewScreen(
 
                         applyWebDarkening(this, settings.forceDarkWeb)
 
+                        setOnTouchListener { _, event ->
+                            multiTouchActive.set(event.pointerCount > 1)
+                            false
+                        }
+
                         val bridge = LMArenaWebBridge(
                             onLog = { lvl, msg -> viewModel.onJsLog(lvl, msg) },
                             onImage = { dataUrl, srcUrl, capSrc, mime, ts ->
@@ -454,6 +494,21 @@ fun WebViewScreen(
                                     mimeTypeHint = mime,
                                     timestampMs = ts
                                 )
+                            },
+                            onImageUrl = { imageUrl, pageUrl, capSrc ->
+                                val activeUrl = pageUrl.ifBlank { viewModel.webState.value.currentUrl }
+                                val ua = this.settings.userAgentString.orEmpty()
+                                val cookies = CookieManager.getInstance().getCookie(imageUrl)
+                                viewModel.onImageUrlCapturedFromWeb(
+                                    imageUrl = imageUrl,
+                                    currentWebUrl = activeUrl,
+                                    captureSource = capSrc,
+                                    userAgent = ua,
+                                    cookies = cookies
+                                )
+                            },
+                            onInnerScroll = { scrolled ->
+                                innerWebScrolled.set(scrolled)
                             }
                         )
                         addJavascriptInterface(bridge, "AndroidLMArena")
@@ -477,6 +532,19 @@ fun WebViewScreen(
                                     canGoBack = view?.canGoBack() ?: false,
                                     canGoForward = view?.canGoForward() ?: false
                                 )
+                                val currentUrl = view?.url
+                                if (view != null && newProgress >= 15 && !currentUrl.isNullOrBlank() &&
+                                    coreInjectedUrl != currentUrl && isArenaHost(currentUrl)
+                                ) {
+                                    coreInjectedUrl = currentUrl
+                                    injectArenaScripts(
+                                        webView = view,
+                                        url = currentUrl,
+                                        settings = viewModel.settings.value,
+                                        customScripts = viewModel.customScripts.value,
+                                        includeCustomScripts = false
+                                    )
+                                }
                             }
 
                             override fun onReceivedTitle(view: WebView?, title: String?) {
@@ -540,6 +608,8 @@ fun WebViewScreen(
                             }
 
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                innerWebScrolled.set(false)
+                                coreInjectedUrl = ""
                                 val targetUrl = url ?: return
                                 viewModel.onWebPageStarted(targetUrl)
                                 view?.let {
@@ -547,13 +617,15 @@ fun WebViewScreen(
                                         webView = it,
                                         url = targetUrl,
                                         settings = viewModel.settings.value,
-                                        customScripts = viewModel.customScripts.value
+                                        customScripts = viewModel.customScripts.value,
+                                        includeCustomScripts = false
                                     )
                                 }
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 swipe.isRefreshing = false
+                                CookieManager.getInstance().flush()
                                 val targetUrl = url ?: return
                                 viewModel.onWebPageFinished(
                                     url = targetUrl,
@@ -565,7 +637,8 @@ fun WebViewScreen(
                                         webView = it,
                                         url = targetUrl,
                                         settings = viewModel.settings.value,
-                                        customScripts = viewModel.customScripts.value
+                                        customScripts = viewModel.customScripts.value,
+                                        includeCustomScripts = true
                                     )
                                     it.evaluateJavascript(LMArenaScripts.SYNC_INDEXED_DB_JS, null)
                                 }
@@ -600,13 +673,31 @@ fun WebViewScreen(
                                     }
                                 }
                             }
+
+                            override fun onRenderProcessGone(
+                                view: WebView?,
+                                detail: RenderProcessGoneDetail?
+                            ): Boolean {
+                                swipe.isRefreshing = false
+                                viewModel.logAppEvent(
+                                    "WebView renderer reiniciado tras presión de memoria; recargando...",
+                                    LogLevel.WARNING
+                                )
+                                val fallbackUrl = viewModel.webState.value.currentUrl
+                                    .ifBlank { viewModel.settings.value.activeDomain.url }
+                                view?.loadUrl(fallbackUrl)
+                                return true
+                            }
                         }
 
                         loadUrl(settings.activeDomain.url)
                     }
 
                     swipe.setOnChildScrollUpCallback { _, _ ->
-                        wv.scrollY > 0 || wv.canScrollVertically(-1)
+                        multiTouchActive.get() ||
+                            innerWebScrolled.get() ||
+                            wv.scrollY > 0 ||
+                            wv.canScrollVertically(-1)
                     }
                     swipe.setOnRefreshListener {
                         viewModel.triggerReload()
@@ -618,6 +709,15 @@ fun WebViewScreen(
                 update = { swipe ->
                     swipe.setColorSchemeColors(colors.accent.toArgb(), colors.tealAccent.toArgb())
                     swipe.setProgressBackgroundColorSchemeColor(colors.surface.toArgb())
+                    val wv = swipe.getChildAt(0) as? WebView
+                    if (wv != null) {
+                        val targetVis = if (isSelectedTab) View.VISIBLE else View.INVISIBLE
+                        if (wv.visibility != targetVis) {
+                            wv.visibility = targetVis
+                        }
+                        wv.isFocusable = isSelectedTab
+                        wv.isFocusableInTouchMode = isSelectedTab
+                    }
                 }
             )
 
@@ -805,7 +905,8 @@ private fun injectArenaScripts(
     webView: WebView,
     url: String,
     settings: AppSettings,
-    customScripts: List<CustomScript>
+    customScripts: List<CustomScript>,
+    includeCustomScripts: Boolean
 ) {
     if (!isArenaHost(url)) return
     webView.evaluateJavascript(LMArenaScripts.PRE_HOOK_BRIDGE_JS, null)
@@ -813,8 +914,10 @@ private fun injectArenaScripts(
         webView.evaluateJavascript(LMArenaScripts.COMPACT_USERSCRIPT, null)
     }
     webView.evaluateJavascript(LMArenaScripts.buildDynamicEnhancementsJs(settings), null)
-    customScripts.filter { it.autoInject && it.code.isNotBlank() }.forEach { script ->
-        webView.evaluateJavascript(script.code, null)
+    if (includeCustomScripts) {
+        customScripts.filter { it.autoInject && it.code.isNotBlank() }.forEach { script ->
+            webView.evaluateJavascript(script.code, null)
+        }
     }
 }
 

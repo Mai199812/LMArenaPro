@@ -1,5 +1,7 @@
 package com.nh.lmarenapro.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
@@ -42,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -49,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -88,6 +92,12 @@ fun EnhancedFloatingPanel(
     var initializedPos by remember { mutableStateOf(false) }
     var offsetX by remember { mutableFloatStateOf(0f) }
     var offsetY by remember { mutableFloatStateOf(0f) }
+    var spinCount by remember { mutableIntStateOf(0) }
+    val syncRotation by animateFloatAsState(
+        targetValue = spinCount * 360f,
+        animationSpec = tween(durationMillis = 480),
+        label = "softRefreshSpin"
+    )
 
     LaunchedEffect(containerSize, panelSize) {
         if (containerSize.width > 0 && containerSize.height > 0 && panelSize.width > 0 && panelSize.height > 0) {
@@ -113,10 +123,11 @@ fun EnhancedFloatingPanel(
         modifier = modifier
             .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
             .onSizeChanged { panelSize = it }
+            .graphicsLayer { alpha = if (initializedPos) 1f else 0f }
     ) {
         Surface(
             modifier = Modifier
-                .widthIn(min = 176.dp, max = 232.dp)
+                .widthIn(min = 168.dp, max = 224.dp)
                 .pointerInput(containerSize, panelSize) {
                     detectDragGestures { change, dragAmount ->
                         change.consume()
@@ -231,7 +242,10 @@ fun EnhancedFloatingPanel(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Button(
-                        onClick = onSoftRefresh,
+                        onClick = {
+                            spinCount++
+                            onSoftRefresh()
+                        },
                         modifier = Modifier
                             .weight(1f)
                             .height(34.dp),
@@ -245,7 +259,9 @@ fun EnhancedFloatingPanel(
                         Icon(
                             imageVector = Icons.Rounded.Sync,
                             contentDescription = null,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier
+                                .size(14.dp)
+                                .graphicsLayer { rotationZ = syncRotation }
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(

@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -47,6 +49,7 @@ import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -58,6 +61,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -117,6 +121,11 @@ fun LibraryScreen(
         modifier = modifier
             .fillMaxSize()
             .background(colors.background)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
             .statusBarsPadding()
     ) {
         Column(
@@ -308,6 +317,15 @@ fun LibraryScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = colors.textSecondary
                         )
+                        if (allImages.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(14.dp))
+                            OutlinedButton(
+                                onClick = { viewModel.resetLibraryFilters() },
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("Restablecer filtros")
+                            }
+                        }
                     }
                 }
             }
@@ -474,6 +492,14 @@ private fun FullscreenImageDialog(
     var showMeta by remember { mutableStateOf(false) }
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
+    var feedbackBanner by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
+
+    LaunchedEffect(feedbackBanner) {
+        if (feedbackBanner != null) {
+            kotlinx.coroutines.delay(2600L)
+            feedbackBanner = null
+        }
+    }
 
     val fullBitmap by produceState<Bitmap?>(initialValue = null, image.filePath) {
         value = viewModel.loadFullBitmap(image.filePath)
@@ -483,15 +509,22 @@ private fun FullscreenImageDialog(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            viewModel.exportImageToGallery(image)
+            viewModel.exportImageToGallery(image) { ok, msg ->
+                feedbackBanner = ok to msg
+            }
         } else {
-            viewModel.emitSnackbar("Permiso de almacenamiento denegado")
+            val msg = "Permiso de almacenamiento denegado"
+            viewModel.emitSnackbar(msg)
+            feedbackBanner = false to msg
         }
     }
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
         BackHandler { onDismiss() }
 
@@ -543,6 +576,8 @@ private fun FullscreenImageDialog(
                                 translationY = offset.y
                             )
                     )
+                } else {
+                    CircularProgressIndicator(color = colors.accent)
                 }
             }
 
@@ -612,9 +647,33 @@ private fun FullscreenImageDialog(
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .background(Color(0xCC06080C))
+                    .navigationBarsPadding()
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                androidx.compose.animation.AnimatedVisibility(visible = feedbackBanner != null) {
+                    val banner = feedbackBanner
+                    if (banner != null) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (banner.first) Color(0xFF0E4D3B) else Color(0xFF7F1D1D),
+                            border = BorderStroke(
+                                1.dp,
+                                if (banner.first) Color(0xFF34D399) else Color(0xFFFCA5A5)
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = banner.second,
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                            )
+                        }
+                    }
+                }
+
                 androidx.compose.animation.AnimatedVisibility(visible = showMeta) {
                     Surface(
                         shape = RoundedCornerShape(16.dp),
@@ -671,7 +730,9 @@ private fun FullscreenImageDialog(
                             ) {
                                 storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
                             } else {
-                                viewModel.exportImageToGallery(image)
+                                viewModel.exportImageToGallery(image) { ok, msg ->
+                                    feedbackBanner = ok to msg
+                                }
                             }
                         },
                         modifier = Modifier.weight(1f),
@@ -691,14 +752,22 @@ private fun FullscreenImageDialog(
                         onClick = {
                             val shareUri = viewModel.getShareUri(image)
                             if (shareUri != null) {
-                                val intent = Intent(Intent.ACTION_SEND).apply {
-                                    type = image.mimeType
-                                    putExtra(Intent.EXTRA_STREAM, shareUri)
-                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                try {
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = image.mimeType
+                                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, "Compartir imagen"))
+                                } catch (_: Exception) {
+                                    val msg = "No hay app disponible para compartir"
+                                    viewModel.emitSnackbar(msg)
+                                    feedbackBanner = false to msg
                                 }
-                                context.startActivity(Intent.createChooser(intent, "Compartir imagen"))
                             } else {
-                                viewModel.emitSnackbar("No se pudo preparar archivo para compartir")
+                                val msg = "No se pudo preparar archivo para compartir"
+                                viewModel.emitSnackbar(msg)
+                                feedbackBanner = false to msg
                             }
                         },
                         modifier = Modifier.weight(1f),
